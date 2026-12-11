@@ -21,7 +21,7 @@ Run using the existing workflow's SHA-256-verified TLA+ v1.8.0 JAR:
 set -eu
 jar="$(pwd)/tla2tools.jar"
 printf '%s  %s\n' \
-  e1f11b75c4b5bc4478ba0ac5cb6ae28e40a01b0016bc33e0aa97da22dfdbcd7f \
+  f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a \
   "$jar" | sha256sum --check -
 java -cp "$jar" tla2sany.SANY formal/TwoClaimantRecovery.tla
 java -XX:+UseParallelGC -jar "$jar" -workers 1 \
