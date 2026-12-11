@@ -28,8 +28,9 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 \
             --output "$RUNNER_TEMP/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          # Upstream v1.8.0, release asset 863770869, built from 308bdb6df1b3f4e3cea97d274c9624d41c70d884.
           printf '%s  %s\n' \
-            'e1f11b75c4b5bc4478ba0ac5cb6ae28e40a01b0016bc33e0aa97da22dfdbcd7f' \
+            'f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a' \
             "$RUNNER_TEMP/tla2tools.jar" | sha256sum --check -
           java -version
       - name: Parse and model-check peer-generation invariants
