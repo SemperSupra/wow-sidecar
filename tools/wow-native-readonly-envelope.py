@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -40,32 +41,52 @@ def get(path):
                 "type": type(exc).__name__}
 
 
-def wait_readiness(expected_gen, timeout=20):
+def matches_readback(path, response, identity):
+    body = response.get("json", {})
+    if (not response["ok"] or body.get("node_id") != identity["node_id"]
+            or type(body.get("generation")) is not int or body["generation"] != identity["generation"]):
+        return False
+    if path == "/readyz":
+        digest = body.get("card_digest")
+        return (body.get("status") == "ready" and isinstance(digest, str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is not None)
+    if body.get("incarnation_id") != identity["incarnation_id"]:
+        return False
+    if path == "/healthz":
+        return (body.get("status") == "ok" and body.get("source_revision") == identity["source_revision"]
+                and body.get("build_version") == identity["build_version"])
+    return body.get("schema") == "wow-sidecar.embodiment-card.v1"
+
+
+def wait_readiness(expected, timeout=20):
     start = time.monotonic()
+    mismatch = "/healthz"
     while time.monotonic() - start < timeout:
-        h, r, c = [get(path) for path in ENDPOINTS]
-        if (h["ok"] and r["ok"] and c["ok"]
-                and h["json"].get("status") == "ok"
-                and r["json"].get("status") == "ready"
-                and c["json"].get("schema") == "wow-sidecar.embodiment-card.v1"
-                and c["json"].get("generation") == expected_gen):
-            return round((time.monotonic() - start)*1000, 3)
+        health = get("/healthz")
+        incarnation = health["json"].get("incarnation_id") if health["ok"] else None
+        mismatch = "/healthz"
+        if isinstance(incarnation, str) and re.fullmatch(r"[0-9a-f]{32}", incarnation):
+            identity = {**expected, "incarnation_id": incarnation}
+            if matches_readback("/healthz", health, identity):
+                # Readiness has node/generation only. Bracket it and the
+                # incarnation-bearing card with two matching health reads.
+                for path in ("/readyz", "/v1/card", "/healthz"):
+                    if not matches_readback(path, get(path), identity):
+                        mismatch = path
+                        break
+                else:
+                    return round((time.monotonic() - start) * 1000, 3), identity
         time.sleep(.1)
-    raise RuntimeError("timeout waiting for authenticated-by-locality read-only identity/status")
+    raise RuntimeError(f"timeout waiting for consistent local identity at {mismatch}")
 
 
-def sample(n, total, expected_gen):
+def sample(n, total, identity):
     started = time.monotonic()
     def once(i):
-        which = i % 3
-        result = get(ENDPOINTS[which])
-        body = result.get("json", {})
-        valid = result["ok"] and (
-            (which == 0 and body.get("status") == "ok")
-            or (which == 1 and body.get("status") == "ready")
-            or (which == 2 and body.get("schema") == "wow-sidecar.embodiment-card.v1"
-                and body.get("generation") == expected_gen))
-        return valid, result["ms"], result.get("type")
+        path = ENDPOINTS[i % len(ENDPOINTS)]
+        result = get(path)
+        valid = matches_readback(path, result, identity)
+        return valid, result["ms"], result.get("type", "identity_mismatch")
     with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
         result = list(pool.map(once, range(total)))
     elapsed = time.monotonic() - started
@@ -73,7 +94,8 @@ def sample(n, total, expected_gen):
     return {
         "concurrency": n, "requests": total,
         "successful_requests": sum(x[0] for x in result),
-        "non_successes": [dict(index=i, error=x[2]) for i, x in enumerate(result) if not x[0]][:8],
+        "non_successes": [dict(index=i, endpoint=ENDPOINTS[i % len(ENDPOINTS)], error=x[2])
+                          for i, x in enumerate(result) if not x[0]][:8],
         "p50_ms": round(statistics.median(latencies), 3),
         "p95_observed_ms": latencies[min(len(latencies)-1, int(.95*(len(latencies)-1)))],
         "max_ms": latencies[-1],
@@ -94,8 +116,15 @@ def proc_rss_kib(name):
 
 
 def main(image, arch):
+    image_id = cli("docker", "image", "inspect", "--format", "{{.Id}}", image).stdout.strip()
+    labels = json.loads(cli("docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image_id).stdout) or {}
+    source = labels.get("org.opencontainers.image.revision", "")
+    version = labels.get("org.opencontainers.image.version", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", source) or not version:
+        raise RuntimeError("native candidate has no exact image source/build identity")
+    expected = {"node_id": "rdte-" + arch, "source_revision": source, "build_version": version}
     report={"schema":"wow-readonly-envelope/v1","source_kind":"public-current-main-candidate",
-            "arch":arch,"no_operator_effects":True,"real_host_reboot":False,
+            "arch":arch,"image_id":image_id,"no_operator_effects":True,"real_host_reboot":False,
             "native_owner_recovery_qualified":False}
     name = "wow-rdte-envelope-" + arch
     with tempfile.TemporaryDirectory(prefix="wow-native-envelope-") as temp:
@@ -109,29 +138,33 @@ def main(image, arch):
             cli("docker","run","-d","--name",name,"--read-only",
                 "--cpus","2","--memory","128m",
                 "--mount",f"type=bind,src={state},dst=/var/lib/wow-sidecar",
-                "-e","WOW_NODE_ID=rdte-"+arch,
+                "-e","WOW_NODE_ID=" + expected["node_id"],
                 "-e","WOW_LOCALITY=cloud",
                 "-e","WOW_LISTEN_ADDR=0.0.0.0:8080",
-                "-p","127.0.0.1:18081:8080",image)
+                "-p","127.0.0.1:18081:8080",image_id)
         try:
             start()
-            report["first_ready_ms"]=wait_readiness(1)
+            report["first_ready_ms"], first = wait_readiness({**expected, "generation": 1})
+            report["first_readback"] = first
             report["startup_rss_kib"]=proc_rss_kib(name)
-            report["batches"]=[sample(n,96,1) for n in (1,8,32)]
+            report["batches"]=[sample(n,96,first) for n in (1,8,32)]
             report["post_load_rss_kib"]=proc_rss_kib(name)
-            report["image_bytes"]=int(cli("docker","image","inspect",image,"--format","{{.Size}}").stdout.strip())
+            report["image_bytes"]=int(cli("docker","image","inspect",image_id,"--format","{{.Size}}").stdout.strip())
             kill=cli("docker","kill","--signal","SIGKILL",name,check=False)
             report["sigkill_exit"]=kill.returncode
             report["cold_replacement_same_state"]=True
             start()
-            report["restart_ready_ms"]=wait_readiness(2)
+            report["restart_ready_ms"], restart = wait_readiness({**expected, "generation": 2})
+            report["restart_readback"] = restart
             report["restart_rss_kib"]=proc_rss_kib(name)
-            report["post_restart"]=sample(8,96,2)
-            report["restart_generation_incremented"]=get("/v1/card").get("json",{}).get("generation")==2
+            report["post_restart"]=sample(8,96,restart)
+            report["restart_generation_incremented"] = restart["generation"] == first["generation"] + 1
+            report["restart_incarnation_changed"] = restart["incarnation_id"] != first["incarnation_id"]
             report["read_only_oracle_pass"]=(
                 all(r["successful_requests"]==r["requests"] for r in report["batches"])
                 and report["post_restart"]["successful_requests"]==96
                 and report["restart_generation_incremented"]
+                and report["restart_incarnation_changed"]
                 and kill.returncode == 0)
         finally:
             stop()
