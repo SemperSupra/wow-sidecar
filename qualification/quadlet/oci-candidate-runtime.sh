@@ -2,7 +2,7 @@
 # Run only in the explicitly scoped public hosted candidate job.
 set -Eeuo pipefail
 
-arch="${1:-amd64}"
+arch="$1"
 layout="$RUNNER_TEMP/wow-sidecar-oci-layout"
 scratch="$(mktemp -d "$RUNNER_TEMP/wow-oci-quadlet.XXXXXXXX")"
 service=wow-public-oci-qualification.service
@@ -19,6 +19,7 @@ case "$arch:$RUNNER_ARCH:$(uname -m)" in
   amd64:X64:x86_64|arm64:ARM64:aarch64) ;;
   *) exit 2 ;;
 esac
+[[ "$EXPECTED_BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]
 test "$(id -u)" -ne 0
 test ! -e "$unit"
 
@@ -132,11 +133,7 @@ systemctl --user start "$service"
 initial="$(ready 1)"
 podman cp "$container:/wow-sidecar" "$scratch/wow-sidecar"
 binary_sha="$(sha256sum "$scratch/wow-sidecar" | cut -d' ' -f1)"
-if [[ "$arch" == arm64 ]]; then
-  test "$binary_sha" = "$EXPECTED_BINARY_SHA256"
-else
-  cmp "build/go-container/$arch/wow-sidecar" "$scratch/wow-sidecar"
-fi
+test "$binary_sha" = "$EXPECTED_BINARY_SHA256"
 systemctl --user restart "$service"
 restarted="$(ready 2)"
 test "$initial" != "$restarted"

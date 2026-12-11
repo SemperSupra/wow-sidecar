@@ -7,6 +7,7 @@ on:
       - 'go/**'
       - 'cmd/wow-sidecar/**'
       - 'Dockerfile.wow-go'
+      - 'qualification/quadlet/oci-candidate-runtime.sh'
       - '.github/workflows/go-container-candidate.yml'
   workflow_dispatch:
 
@@ -15,13 +16,17 @@ permissions:
 
 jobs:
   container-candidate:
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name != 'SemperSupra/wow-sidecar' ||
-      github.event.pull_request.head.ref != 'qualification/go-oci-quadlet-arm64-20261211' ||
-      github.event.pull_request.base.ref != 'qualification/go-oci-quadlet-20261211'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      source_sha: ${{ steps.identity.outputs.sha }}
+      source_tree: ${{ steps.identity.outputs.tree }}
+      build_version: ${{ steps.identity.outputs.version }}
+      amd64_sha256: ${{ steps.binaries.outputs.amd64_sha256 }}
+      arm64_sha256: ${{ steps.binaries.outputs.arm64_sha256 }}
+      archive_sha256: ${{ steps.oci.outputs.sha256 }}
+      archive_bytes: ${{ steps.oci.outputs.bytes }}
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -34,16 +39,19 @@ jobs:
 
       - name: Bind exact candidate identity
         id: identity
+        env:
+          REQUESTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           test "${#sha}" -eq 40
           case "$sha" in (*[!0-9a-f]*|'') exit 2;; esac
+          test "$sha" = "$REQUESTED_SHA"
+          tree="$(git rev-parse HEAD^{tree})"
           version="0.0.0-dev.${sha:0:12}"
-          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-          printf 'candidate_sha=%s\nbuild_version=%s\n' "$sha" "$version"
+          printf 'sha=%s\ntree=%s\nversion=%s\n' "$sha" "$tree" "$version" >> "$GITHUB_OUTPUT"
+          printf 'candidate_sha=%s\ncandidate_tree=%s\nbuild_version=%s\n' "$sha" "$tree" "$version"
 
       - name: Public-safety and dependency guard
         shell: bash
@@ -71,6 +79,7 @@ jobs:
           go test ./...
 
       - name: Cross-compile exact static binaries
+        id: binaries
         env:
           CANDIDATE_SHA: ${{ steps.identity.outputs.sha }}
           BUILD_VERSION: ${{ steps.identity.outputs.version }}
@@ -86,6 +95,10 @@ jobs:
           file build/go-container/amd64/wow-sidecar | grep -q 'x86-64'
           file build/go-container/arm64/wow-sidecar | grep -Eq 'ARM aarch64|ARM64|aarch64'
           sha256sum build/go-container/amd64/wow-sidecar build/go-container/arm64/wow-sidecar build/go-container/ca-certificates.crt
+          for arch in amd64 arm64; do
+            binary_sha="$(sha256sum "build/go-container/$arch/wow-sidecar" | cut -d' ' -f1)"
+            printf '%s_sha256=%s\n' "$arch" "$binary_sha" >> "$GITHUB_OUTPUT"
+          done
           version_json="$(build/go-container/amd64/wow-sidecar version)"
           printf '%s\n' "$version_json"
           jq -e --arg sha "$CANDIDATE_SHA" --arg version "$BUILD_VERSION"             '.source_revision == $sha and .build_version == $version and .product == "wow-sidecar"'             <<<"$version_json"
@@ -134,6 +147,7 @@ jobs:
           cleanup
 
       - name: Assemble two-platform OCI image layout
+        id: oci
         env:
           CANDIDATE_SHA: ${{ steps.identity.outputs.sha }}
           BUILD_VERSION: ${{ steps.identity.outputs.version }}
@@ -211,11 +225,14 @@ jobs:
           if platforms != expected:
               raise SystemExit(f"unexpected OCI platforms: {sorted(platforms)}")
           PY
-          sha256sum "$oci"
+          archive_sha="$(sha256sum "$oci" | cut -d' ' -f1)"
+          printf 'oci_archive_sha256=%s\n' "$archive_sha"
+          printf 'sha256=%s\nbytes=%s\n' "$archive_sha" "$size" >> "$GITHUB_OUTPUT"
           trap - EXIT
           cleanup_builder
 
       - name: Retain verified candidate OCI layout
+        id: retain
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wow-sidecar-go-oci-candidate-${{ github.run_attempt }}
@@ -224,56 +241,70 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-      - name: Qualify candidate OCI bytes with rootless user-systemd Quadlet
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'SemperSupra/wow-sidecar' && github.event.pull_request.head.ref == 'qualification/go-oci-quadlet-20261211' && github.event.pull_request.base.ref == 'qualification/go-oci-artifact-20261211'
-        timeout-minutes: 8
-        env:
-          CANDIDATE_SHA: ${{ steps.identity.outputs.sha }}
-          BUILD_VERSION: ${{ steps.identity.outputs.version }}
-        run: bash qualification/quadlet/oci-candidate-runtime.sh
-
-  retained-arm64-quadlet:
-    # One-time native comparison of the same public OCI archive used for the amd64 receipt.
+  native-quadlet:
+    needs: container-candidate
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == 'SemperSupra/wow-sidecar' &&
-      github.event.pull_request.head.ref == 'qualification/go-oci-quadlet-arm64-20261211' &&
-      github.event.pull_request.base.ref == 'qualification/go-oci-quadlet-20261211'
-    runs-on: ubuntu-24.04-arm
+      github.repository == 'SemperSupra/wow-sidecar' &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
-    permissions:
-      actions: read
-      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - name: Verify the retained public OCI artifact from run 48754068406
+      - name: Bind checkout and artifact ID to the candidate producer
         env:
-          GH_TOKEN: ${{ github.token }}
-          QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha }}
+          CANDIDATE_SHA: ${{ needs.container-candidate.outputs.source_sha }}
+          CANDIDATE_TREE: ${{ needs.container-candidate.outputs.source_tree }}
+          ARTIFACT_ID: ${{ needs.container-candidate.outputs.artifact_id }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$QUALIFICATION_SHA"
-          printf 'qualification_head=%s\nqualification_tree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
-          cd "$RUNNER_TEMP"
-          timeout 90s gh api repos/SemperSupra/wow-sidecar/actions/artifacts/16505067500/zip > wow-sidecar-go-oci.zip
-          test "$(wc -c < wow-sidecar-go-oci.zip)" -eq 5862038
-          printf '%s  %s\n' b0c8bd63825c37bb2e29b1a0a153689a55cd59d500a026dd0bae12c7d69a6b97 wow-sidecar-go-oci.zip | sha256sum --check
-          test "$(unzip -Z1 wow-sidecar-go-oci.zip)" = wow-sidecar-go.oci
-          unzip -tq wow-sidecar-go-oci.zip
-          unzip -q wow-sidecar-go-oci.zip
-          test "$(wc -c < wow-sidecar-go.oci)" -eq 5861888
-          printf '%s  %s\n' 71b5f166d63acbed73f1c07f24759b09a35ba1f6a17c7d01c9301822b4950eef wow-sidecar-go.oci | sha256sum --check
-          mkdir wow-sidecar-oci-layout
-          tar -xf wow-sidecar-go.oci -C wow-sidecar-oci-layout
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          printf 'qualification_head=%s\nqualification_tree=%s\nartifact_id=%s\n' "$CANDIDATE_SHA" "$CANDIDATE_TREE" "$ARTIFACT_ID"
 
-      - name: Qualify retained ARM64 OCI bytes with rootless user-systemd Quadlet
+      - name: Download the OCI artifact from this run by exact ID
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          artifact-ids: ${{ needs.container-candidate.outputs.artifact_id }}
+          path: ${{ runner.temp }}/wow-sidecar-candidate
+
+      - name: Verify the OCI archive before unpacking
         env:
-          CANDIDATE_SHA: bf8261a16f54d9739da59d82fa5250adf46ebf92
-          BUILD_VERSION: 0.0.0-dev.bf8261a16f54
-          EXPECTED_BINARY_SHA256: 51d6815c8fd681650106b3485de44d4038c57eeb037de158737d6fdd4d8295be
-        run: bash qualification/quadlet/oci-candidate-runtime.sh arm64
+          ARCHIVE_BYTES: ${{ needs.container-candidate.outputs.archive_bytes }}
+          ARCHIVE_SHA256: ${{ needs.container-candidate.outputs.archive_sha256 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wow-sidecar-candidate"
+          test "$(find . -mindepth 1 -maxdepth 1 -printf '%f\n')" = wow-sidecar-go.oci
+          test -f wow-sidecar-go.oci
+          test ! -L wow-sidecar-go.oci
+          size="$(stat --format=%s wow-sidecar-go.oci)"
+          test "$size" -gt 0
+          test "$size" -le "$((32 * 1024 * 1024))"
+          test "$size" = "$ARCHIVE_BYTES"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" wow-sidecar-go.oci | sha256sum --check --strict
+          printf 'oci_archive_bytes=%s\noci_archive_sha256=%s\n' "$size" "$ARCHIVE_SHA256"
+          mkdir "$RUNNER_TEMP/wow-sidecar-oci-layout"
+          tar -xf wow-sidecar-go.oci -C "$RUNNER_TEMP/wow-sidecar-oci-layout"
+
+      - name: Qualify the OCI bytes with rootless user-systemd Quadlet
+        env:
+          CANDIDATE_SHA: ${{ needs.container-candidate.outputs.source_sha }}
+          BUILD_VERSION: ${{ needs.container-candidate.outputs.build_version }}
+          EXPECTED_BINARY_SHA256: ${{ needs.container-candidate.outputs[format('{0}_sha256', matrix.arch)] }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: bash qualification/quadlet/oci-candidate-runtime.sh "$TARGET_ARCH"
