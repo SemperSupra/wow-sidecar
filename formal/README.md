@@ -14,11 +14,11 @@ has an exclusive generation lease, or that peer activation is safe.
 The companion public pull-request workflow downloads the *official* TLA+
 `tlaplus/tlaplus` v1.8.0 release tool JAR by its versioned asset URL
 and validates the GitHub release asset's published SHA-256
-`e1f11b75c4b5bc4478ba0ac5cb6ae28e40a01b0016bc33e0aa97da22dfdbcd7f`.
+`f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a`.
 The older prerelease pin `011267fc...` failed on 2026-11-09: the
 same-tag asset is now published with a different digest. A version URL alone
 is not immutable; verify GitHub's release-asset digest before pin updates.
-Do not substitute a rolling URL or unverified JAR.
+On 2026-12-11, run 48745926713 stopped before model execution because the prior `e1f11b75...` pin no longer matched. The upstream release metadata and [asset 863770869](https://api.github.com/repos/tlaplus/tlaplus/releases/assets/863770869) now report the digest above for the mutable v1.8.0 prerelease. This pin is a reviewed candidate; the downloaded bytes must still pass the checksum check before execution. Do not substitute a rolling URL or unverified JAR.
 
 With that JAR and Java >= 11:
 
