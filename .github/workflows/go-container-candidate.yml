@@ -218,3 +218,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+      - name: Qualify candidate OCI bytes with rootless user-systemd Quadlet
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'SemperSupra/wow-sidecar' && github.event.pull_request.head.ref == 'qualification/go-oci-quadlet-20261211' && github.event.pull_request.base.ref == 'qualification/go-oci-artifact-20261211'
+        timeout-minutes: 8
+        env:
+          CANDIDATE_SHA: ${{ steps.identity.outputs.sha }}
+          BUILD_VERSION: ${{ steps.identity.outputs.version }}
+        run: bash qualification/quadlet/oci-candidate-runtime.sh
