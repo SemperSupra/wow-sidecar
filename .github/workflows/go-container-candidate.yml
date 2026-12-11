@@ -157,6 +157,10 @@ jobs:
             --build-arg WOW_BUILD_VERSION="$BUILD_VERSION" \
             --provenance=false \
             --output "type=oci,dest=$oci" .
+          size="$(stat --format=%s "$oci")"
+          test "$size" -gt 0
+          test "$size" -le "$((32 * 1024 * 1024))"
+          printf 'oci_archive_bytes=%s\n' "$size"
           layout="$RUNNER_TEMP/wow-sidecar-oci-layout"
           mkdir -p "$layout"
           tar -xf "$oci" -C "$layout"
@@ -205,3 +209,12 @@ jobs:
           sha256sum "$oci"
           trap - EXIT
           cleanup_builder
+
+      - name: Retain verified candidate OCI layout
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wow-sidecar-go-oci-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wow-sidecar-go.oci
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
