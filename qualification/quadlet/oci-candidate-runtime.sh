@@ -2,6 +2,7 @@
 # Run only in the explicitly scoped public hosted candidate job.
 set -Eeuo pipefail
 
+arch="${1:-amd64}"
 layout="$RUNNER_TEMP/wow-sidecar-oci-layout"
 scratch="$(mktemp -d "$RUNNER_TEMP/wow-oci-quadlet.XXXXXXXX")"
 service=wow-public-oci-qualification.service
@@ -14,7 +15,10 @@ endpoint=http://127.0.0.1:18081
 
 test "$GITHUB_ACTIONS" = true
 test "$RUNNER_OS" = Linux
-test "$RUNNER_ARCH" = X64
+case "$arch:$RUNNER_ARCH:$(uname -m)" in
+  amd64:X64:x86_64|arm64:ARM64:aarch64) ;;
+  *) exit 2 ;;
+esac
 test "$(id -u)" -ne 0
 test ! -e "$unit"
 
@@ -38,18 +42,19 @@ podman --version
 test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
 
 # Flatten only the OCI index. Keep the platform manifest and its blobs unchanged.
-flat="$scratch/amd64"
+flat="$scratch/$arch"
 mkdir "$flat"
 cp -r "$layout/blobs" "$flat/"
 cp "$layout/oci-layout" "$flat/"
-python3 - "$layout" "$flat" > "$scratch/oci-digests" <<'PY'
+python3 - "$layout" "$flat" "$arch" > "$scratch/oci-digests" <<'PY'
 import hashlib
 import json
 import re
 import sys
 from pathlib import Path
 
-root, flat = map(Path, sys.argv[1:])
+root, flat = map(Path, sys.argv[1:3])
+arch = sys.argv[3]
 
 def verified_blob(descriptor):
     digest = descriptor["digest"]
@@ -65,7 +70,7 @@ def platform_descriptors(index):
             yield from platform_descriptors(json.loads(verified_blob(descriptor)))
         else:
             platform = descriptor.get("platform", {})
-            if platform.get("os") == "linux" and platform.get("architecture") == "amd64":
+            if platform.get("os") == "linux" and platform.get("architecture") == arch:
                 yield descriptor
 
 (selected,) = platform_descriptors(json.loads((root / "index.json").read_text()))
@@ -76,8 +81,8 @@ for descriptor in [manifest["config"], *manifest["layers"]]:
 print(selected["digest"], manifest["config"]["digest"])
 PY
 read -r manifest_digest config_digest < "$scratch/oci-digests"
-tar -cf "$scratch/amd64.oci" -C "$flat" index.json oci-layout blobs
-imported="$(podman pull --quiet "oci-archive:$scratch/amd64.oci")"
+tar -cf "$scratch/$arch.oci" -C "$flat" index.json oci-layout blobs
+imported="$(podman pull --quiet "oci-archive:$scratch/$arch.oci")"
 test "${imported#sha256:}" = "${config_digest#sha256:}"
 podman tag "$imported" "$image"
 test "$(podman image inspect "$image" --format '{{.Config.User}}')" = '10001:10001'
@@ -126,8 +131,12 @@ systemctl --user daemon-reload
 systemctl --user start "$service"
 initial="$(ready 1)"
 podman cp "$container:/wow-sidecar" "$scratch/wow-sidecar"
-cmp build/go-container/amd64/wow-sidecar "$scratch/wow-sidecar"
 binary_sha="$(sha256sum "$scratch/wow-sidecar" | cut -d' ' -f1)"
+if [[ "$arch" == arm64 ]]; then
+  test "$binary_sha" = "$EXPECTED_BINARY_SHA256"
+else
+  cmp "build/go-container/$arch/wow-sidecar" "$scratch/wow-sidecar"
+fi
 systemctl --user restart "$service"
 restarted="$(ready 2)"
 test "$initial" != "$restarted"
@@ -137,5 +146,5 @@ test ! -e "$unit"
 test "$(podman ps -a --filter "name=^$container$" --format '{{.Names}}')" = ""
 trap - EXIT
 
-printf 'quadlet_runtime=PASS\nsource_revision=%s\nmanifest_digest=%s\nconfig_digest=%s\nbinary_sha256=%s\ngenerations=1,2\n' \
-  "$CANDIDATE_SHA" "$manifest_digest" "$config_digest" "$binary_sha"
+printf 'quadlet_runtime=PASS\nplatform=linux/%s\nsource_revision=%s\nmanifest_digest=%s\nconfig_digest=%s\nbinary_sha256=%s\ngenerations=1,2\n' \
+  "$arch" "$CANDIDATE_SHA" "$manifest_digest" "$config_digest" "$binary_sha"

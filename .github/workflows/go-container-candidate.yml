@@ -15,6 +15,11 @@ permissions:
 
 jobs:
   container-candidate:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != 'SemperSupra/wow-sidecar' ||
+      github.event.pull_request.head.ref != 'qualification/go-oci-quadlet-arm64-20261211' ||
+      github.event.pull_request.base.ref != 'qualification/go-oci-quadlet-20261211'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -226,3 +231,49 @@ jobs:
           CANDIDATE_SHA: ${{ steps.identity.outputs.sha }}
           BUILD_VERSION: ${{ steps.identity.outputs.version }}
         run: bash qualification/quadlet/oci-candidate-runtime.sh
+
+  retained-arm64-quadlet:
+    # One-time native comparison of the same public OCI archive used for the amd64 receipt.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == 'SemperSupra/wow-sidecar' &&
+      github.event.pull_request.head.ref == 'qualification/go-oci-quadlet-arm64-20261211' &&
+      github.event.pull_request.base.ref == 'qualification/go-oci-quadlet-20261211'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify the retained public OCI artifact from run 48754068406
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QUALIFICATION_SHA"
+          printf 'qualification_head=%s\nqualification_tree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+          cd "$RUNNER_TEMP"
+          timeout 90s gh api repos/SemperSupra/wow-sidecar/actions/artifacts/16505067500/zip > wow-sidecar-go-oci.zip
+          test "$(wc -c < wow-sidecar-go-oci.zip)" -eq 5862038
+          printf '%s  %s\n' b0c8bd63825c37bb2e29b1a0a153689a55cd59d500a026dd0bae12c7d69a6b97 wow-sidecar-go-oci.zip | sha256sum --check
+          test "$(unzip -Z1 wow-sidecar-go-oci.zip)" = wow-sidecar-go.oci
+          unzip -tq wow-sidecar-go-oci.zip
+          unzip -q wow-sidecar-go-oci.zip
+          test "$(wc -c < wow-sidecar-go.oci)" -eq 5861888
+          printf '%s  %s\n' 71b5f166d63acbed73f1c07f24759b09a35ba1f6a17c7d01c9301822b4950eef wow-sidecar-go.oci | sha256sum --check
+          mkdir wow-sidecar-oci-layout
+          tar -xf wow-sidecar-go.oci -C wow-sidecar-oci-layout
+
+      - name: Qualify retained ARM64 OCI bytes with rootless user-systemd Quadlet
+        env:
+          CANDIDATE_SHA: bf8261a16f54d9739da59d82fa5250adf46ebf92
+          BUILD_VERSION: 0.0.0-dev.bf8261a16f54
+          EXPECTED_BINARY_SHA256: 51d6815c8fd681650106b3485de44d4038c57eeb037de158737d6fdd4d8295be
+        run: bash qualification/quadlet/oci-candidate-runtime.sh arm64
