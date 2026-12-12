@@ -160,3 +160,23 @@ Go may become the default runtime only after:
 4. cross-architecture amd64/arm64 results agree;
 5. the legacy pinned-repository capability is migrated or retained through an explicit bounded compatibility adapter;
 6. no authority or privilege envelope widens.
+
+## Reproduce the public conformance checks
+
+From the repository root, using an isolated Python environment and a Go toolchain that satisfies `go.mod`:
+
+```sh
+python -m pip install -e .
+python -m unittest -v tests.test_conformance_vectors
+go vet ./go/...
+go test ./go/...
+```
+
+The existing [Go conformance workflow](../.github/workflows/go-conformance.yml)
+also cross-compiles the protocol tests for Linux amd64 and arm64. Cross-compilation
+is build evidence, not execution on those architectures. Use the independent
+[native architecture runtime workflow](../.github/workflows/go-native-arch-runtime.yml)
+for native runtime and container checks, and the [formal model workflow](../.github/workflows/go-peer-formal.yml)
+for abstract-model results. Neither substitutes for differential product tests or
+an approved migration decision. Bind the results to the tested Git revision and
+preserve failed jobs as well as successful jobs.

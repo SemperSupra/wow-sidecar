@@ -18,12 +18,29 @@ successful TLC run plus the targeted negative control are required.
 Run using the existing workflow's SHA-256-verified TLA+ v1.8.0 JAR:
 
 ~~~sh
-java -cp tla2tools.jar tla2sany.SANY formal/TwoClaimantRecovery.tla
-java -XX:+UseParallelGC -jar tla2tools.jar -workers 1 \
-  -config formal/TwoClaimantRecovery.cfg formal/TwoClaimantRecovery.tla
-java -XX:+UseParallelGC -jar tla2tools.jar -workers 1 \
-  -config formal/TwoClaimantRecoveryUnsafe.cfg formal/TwoClaimantRecoveryUnsafe.tla
+set -eu
+jar="$(pwd)/tla2tools.jar"
+printf '%s  %s\n' \
+  f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a \
+  "$jar" | sha256sum --check -
+java -cp "$jar" tla2sany.SANY formal/TwoClaimantRecovery.tla
+java -XX:+UseParallelGC -jar "$jar" -workers 1 \
+  -config formal/TwoClaimantRecovery.cfg formal/TwoClaimantRecovery.tla \
+  > two-claimant-safe.log 2>&1
+grep -F 'Model checking completed' two-claimant-safe.log
+( cd formal && java -cp "$jar" tla2sany.SANY TwoClaimantRecoveryUnsafe.tla )
+if java -XX:+UseParallelGC -jar "$jar" -workers 1 \
+  -config formal/TwoClaimantRecoveryUnsafe.cfg formal/TwoClaimantRecoveryUnsafe.tla \
+  > two-claimant-unsafe.log 2>&1; then
+  echo 'Unexpected success of unsafe model' >&2
+  exit 1
+fi
+grep -F 'Invariant AtMostOneEffect is violated' two-claimant-unsafe.log
 ~~~
+
+Run from the repository root. Retain both logs and the tool digest. A nonzero
+exit alone does not qualify the negative control: a parse error or unrelated
+failure must not be mistaken for the expected counterexample.
 
 **Scope limits:** finite state/safety only; no temporal fairness or liveness,
 real GitHub CAS, real HTTP retries, provider authentication, independently
